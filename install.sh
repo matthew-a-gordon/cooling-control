@@ -26,6 +26,7 @@ echo "Building Rust binary..."
 REAL_USER=${SUDO_USER:-$USER}
 REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
 sudo -u "$REAL_USER" env HOME="$REAL_HOME" PATH="$REAL_HOME/.cargo/bin:$PATH" cargo build --release
+systemctl stop cooling-control.service 2>/dev/null || true  # can't overwrite a running binary
 cp target/release/cooling-control /opt/cooling-control/
 chmod +x /opt/cooling-control/cooling-control
 

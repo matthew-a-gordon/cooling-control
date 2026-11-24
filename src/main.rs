@@ -7,7 +7,6 @@ mod sensors;
 mod signal;
 
 use aquacomputer::{AqcDevice, D5NEXT, QUADRO};
-use hidapi::HidApi;
 use notify::TempStatus;
 use std::{
     sync::atomic::Ordering,
@@ -37,26 +36,16 @@ fn main() {
     let sensor_paths = sensors::SensorPaths::discover();
     let nvml_ctx = sensors::NvmlContext::init();
 
-    let api_opt: Option<HidApi> = match HidApi::new() {
-        Ok(api) => Some(api),
-        Err(e) => {
-            error!("HID API init failed: {e} — hardware control disabled");
-            None
-        }
-    };
-
     let mut quadro: Option<AqcDevice> = None;
     let mut d5next: Option<AqcDevice> = None;
 
-    if let Some(ref api) = api_opt {
-        match AqcDevice::open(api, &QUADRO) {
-            Ok(dev) => { info!("Aquacomputer Quadro opened"); quadro = Some(dev); }
-            Err(e)  => warn!("{e} — radiator and NIC fan control disabled"),
-        }
-        match AqcDevice::open(api, &D5NEXT) {
-            Ok(dev) => { info!("Aquacomputer D5 Next opened"); d5next = Some(dev); }
-            Err(e)  => warn!("{e} — pump control disabled"),
-        }
+    match AqcDevice::open(&QUADRO) {
+        Ok(dev) => { info!("Aquacomputer Quadro found"); quadro = Some(dev); }
+        Err(e)  => warn!("{e} — radiator and NIC fan control disabled"),
+    }
+    match AqcDevice::open(&D5NEXT) {
+        Ok(dev) => { info!("Aquacomputer D5 Next found"); d5next = Some(dev); }
+        Err(e)  => warn!("{e} — pump control disabled"),
     }
 
     let mut smoothing = control::SmoothingState::new();

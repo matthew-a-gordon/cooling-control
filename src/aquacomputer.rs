@@ -1,107 +1,113 @@
 use anyhow::{anyhow, Result};
-use crc::{Crc, CRC_16_USB};
-use hidapi::{HidApi, HidDevice};
+use std::{fs, path::PathBuf};
 use tracing::debug;
-
-// CRC engine computed entirely at compile time (Crc::new is const fn in crc v3).
-const CRC_ENGINE: Crc<u16> = Crc::<u16>::new(&CRC_16_USB);
-
-/// Aquacomputer USB vendor ID.
-const AQC_VID: u16 = 0x0C70;
 
 // ---------------------------------------------------------------------------
 // Device descriptors
 // ---------------------------------------------------------------------------
 
 pub struct DeviceDescriptor {
-    pub pid: u16,
-    /// Total length of the feature report buffer (including the report-ID byte).
-    pub ctrl_report_len: usize,
-    /// Slice of (channel-name, base-offset) pairs.
-    pub channels: &'static [(&'static str, usize)],
+    /// Value of the hwmon `name` file exposed by the kernel `aquacomputer_d5next` driver.
+    pub hwmon_name: &'static str,
+    /// Slice of (channel-name, pwm-file-name) pairs.
+    pub channels: &'static [(&'static str, &'static str)],
 }
 
 pub static QUADRO: DeviceDescriptor = DeviceDescriptor {
-    pid: 0xF00D,
-    ctrl_report_len: 0x3C1, // 961 bytes
+    hwmon_name: "quadro",
     channels: &[
-        ("fan1", 0x36),
-        ("fan2", 0x8B),
-        ("fan3", 0xE0),
-        ("fan4", 0x135),
+        ("fan1", "pwm1"),
+        ("fan2", "pwm2"),
+        ("fan3", "pwm3"),
+        ("fan4", "pwm4"),
     ],
 };
 
 pub static D5NEXT: DeviceDescriptor = DeviceDescriptor {
-    pid: 0xF00E,
-    ctrl_report_len: 0x329, // 809 bytes
-    channels: &[("fan", 0x41), ("pump", 0x96)],
+    hwmon_name: "d5next",
+    channels: &[("pump", "pwm1"), ("fan", "pwm2")],
 };
 
 // ---------------------------------------------------------------------------
 // Device handle
 // ---------------------------------------------------------------------------
 
+/// Speed control through the kernel driver's hwmon `pwm*` attributes.
+///
+/// The kernel `aquacomputer_d5next` driver owns the device's HID interface and
+/// rejects raw hidraw control reports from userspace (EINVAL), so all writes go
+/// through sysfs instead.  The driver builds and sends the control report itself.
 pub struct AqcDevice {
-    hid: HidDevice,
+    dir: PathBuf,
     desc: &'static DeviceDescriptor,
 }
 
 impl AqcDevice {
-    /// Open the device described by `desc`.  Returns an error if the device is
-    /// not present or cannot be opened (non-fatal; caller stores `Option`).
-    pub fn open(api: &HidApi, desc: &'static DeviceDescriptor) -> Result<Self> {
-        let hid = api
-            .open(AQC_VID, desc.pid)
-            .map_err(|e| anyhow!("HID open {:04x}:{:04x} failed: {e}", AQC_VID, desc.pid))?;
-        Ok(AqcDevice { hid, desc })
+    /// Locate the hwmon directory for `desc`.  Returns an error if the kernel
+    /// driver has not registered the device (non-fatal; caller stores `Option`).
+    pub fn open(desc: &'static DeviceDescriptor) -> Result<Self> {
+        let entries = fs::read_dir("/sys/class/hwmon")
+            .map_err(|e| anyhow!("cannot read /sys/class/hwmon: {e}"))?;
+
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if let Ok(name) = fs::read_to_string(dir.join("name")) {
+                if name.trim() == desc.hwmon_name {
+                    return Ok(AqcDevice { dir, desc });
+                }
+            }
+        }
+        Err(anyhow!("hwmon device '{}' not found", desc.hwmon_name))
     }
 
-    /// Send a single feature report that sets every channel listed in `speeds`
-    /// to fixed-percent mode.  Channels not listed default to `fallback_pct`
-    /// (use 100 as a safe "full speed" default for any channel you don't
-    /// actively control).
+    /// Set every channel the descriptor knows about.  Channels not listed in
+    /// `speeds` get `fallback_pct` (use 100 as a safe "full speed" default for
+    /// any channel you don't actively control).
     ///
-    /// # Why no GET step
-    ///
-    /// Aquacomputer devices don't implement `HID_REQ_GET_REPORT` for the
-    /// control report (0x03) when the kernel `aquacomputer_d5next` driver is
-    /// bound — the hidraw `HIDIOCGFEATURE` ioctl returns EINVAL.  The Python
-    /// liquidctl driver side-steps this by using the libusb backend (exclusive
-    /// device claim), which we deliberately avoid to coexist with the kernel
-    /// driver's sysfs sensor interface.
-    ///
-    /// Sending a complete report without a prior GET is safe because we supply
-    /// ALL channels in every write, so no channel is ever silently left in an
-    /// unknown state.
+    /// Every channel is attempted even if an earlier one fails, so one bad
+    /// write cannot leave the remaining channels stale.  Returns an error that
+    /// lists each failed channel.
     pub fn set_speeds(&mut self, speeds: &[(&str, u8)], fallback_pct: u8) -> Result<()> {
-        let len = self.desc.ctrl_report_len;
-        let mut buf = vec![0u8; len];
-        buf[0] = 0x03; // Report ID
+        let mut failures: Vec<String> = Vec::new();
 
-        // Set every channel the descriptor knows about.
-        for (ch_name, base) in self.desc.channels {
+        for (ch_name, pwm_file) in self.desc.channels {
             let duty = speeds
                 .iter()
                 .find(|(name, _)| *name == *ch_name)
                 .map(|(_, d)| *d)
-                .unwrap_or(fallback_pct);
+                .unwrap_or(fallback_pct)
+                .min(100);
 
-            buf[*base] = 0x00; // Mode = fixed percent
-            let speed_raw = (duty as u16) * 100;
-            buf[*base + 1..*base + 3].copy_from_slice(&speed_raw.to_be_bytes());
+            let pwm = duty_to_pwm(duty);
+            debug!("  {ch_name} → {duty}% (pwm {pwm})");
 
-            debug!("  {ch_name} → {duty}% (raw {speed_raw})");
+            if let Err(e) = fs::write(self.dir.join(pwm_file), pwm.to_string()) {
+                failures.push(format!("{ch_name} ({pwm_file}): {e}"));
+            }
         }
 
-        // Recompute CRC-16/USB over buf[1..len-2], store BE u16 at buf[len-2..len].
-        let crc_val = CRC_ENGINE.checksum(&buf[1..len - 2]);
-        buf[len - 2..len].copy_from_slice(&crc_val.to_be_bytes());
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!("pwm write failed: {}", failures.join("; ")))
+        }
+    }
+}
 
-        self.hid
-            .send_feature_report(&buf)
-            .map_err(|e| anyhow!("send_feature_report failed: {e}"))?;
+/// Convert a 0–100 duty percentage to the hwmon 0–255 pwm scale (rounded).
+fn duty_to_pwm(duty: u8) -> u8 {
+    ((duty as u16 * 255 + 50) / 100) as u8
+}
 
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::duty_to_pwm;
+
+    #[test]
+    fn duty_maps_to_pwm_range() {
+        assert_eq!(duty_to_pwm(0), 0);
+        assert_eq!(duty_to_pwm(100), 255);
+        assert_eq!(duty_to_pwm(50), 128);
+        assert_eq!(duty_to_pwm(80), 204);
     }
 }
