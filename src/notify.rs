@@ -1,45 +1,159 @@
-use tracing::{error, warn};
+use crate::alerts::{Alerts, Event};
+use std::{
+    os::unix::{fs::MetadataExt, process::CommandExt},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+use tracing::{debug, error, info, warn};
+
+const APP_NAME: &str = "cooling-control";
+
+/// How often an ongoing fault is re-notified.  This also covers faults that
+/// start before anyone logs in: the next reminder reaches the new session.
+const REMIND_EVERY: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Copy)]
+pub enum Urgency {
+    Normal,
+    Critical,
+}
+
+impl Urgency {
+    fn as_str(self) -> &'static str {
+        match self {
+            Urgency::Normal => "normal",
+            Urgency::Critical => "critical",
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Desktop notifications
 // ---------------------------------------------------------------------------
 
-/// Send a desktop notification to every active user session.
+/// Send a desktop notification to every logged-in user session.
 ///
-/// This is called from a root-owned systemd service, so we can't use the
-/// ambient `DBUS_SESSION_BUS_ADDRESS`.  Instead we iterate `/run/user/*/bus`
-/// — the systemd user-session D-Bus sockets — and invoke `notify-send` once
-/// per logged-in user.  Silently succeeds if no notification daemon is
-/// running or `notify-send` is not installed.
+/// The daemon runs as root under systemd, so there is no ambient session
+/// bus.  For each `/run/user/<uid>` with uid >= 1000 we run `notify-send` as
+/// that user (the runtime directory is mode 0700, so root without
+/// CAP_DAC_OVERRIDE cannot reach the bus socket itself).
 ///
-/// `urgency` is passed directly to `notify-send --urgency`: "low" | "normal" | "critical"
-pub fn desktop(summary: &str, body: &str, urgency: &str) {
-    let Ok(entries) = std::fs::read_dir("/run/user") else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let uid = fname.to_string_lossy();
-        // Only process numeric UIDs (skip stray files).
-        if !uid.chars().all(|c| c.is_ascii_digit()) {
-            continue;
+/// `notify-send` runs in the background so a stuck D-Bus cannot stall the
+/// control loop.  Every delivery failure is logged at ERROR.
+pub fn desktop(summary: &str, body: &str, urgency: Urgency) {
+    let entries = match std::fs::read_dir("/run/user") {
+        Ok(e) => e,
+        Err(e) => {
+            error!(
+                "Cannot deliver desktop notification: /run/user unreadable ({e}); \
+                 check the unit's ProtectHome setting. Undelivered: {summary}: {body}"
+            );
+            return;
         }
-        let bus = format!("unix:path=/run/user/{uid}/bus");
-        match std::process::Command::new("notify-send")
-            .env("DBUS_SESSION_BUS_ADDRESS", &bus)
+    };
+
+    let mut sessions = 0;
+    for entry in entries.flatten() {
+        let Ok(uid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if uid < 1000 {
+            continue; // system accounts such as the gdm greeter
+        }
+        let runtime_dir = entry.path();
+        let gid = match std::fs::metadata(&runtime_dir) {
+            Ok(m) => m.gid(),
+            Err(e) => {
+                error!("Cannot stat {}: {e}", runtime_dir.display());
+                continue;
+            }
+        };
+        sessions += 1;
+
+        let spawned = Command::new("notify-send")
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/bus", runtime_dir.display()),
+            )
             .args([
                 "--urgency",
-                urgency,
+                urgency.as_str(),
                 "--app-name",
-                "liquidctl-monitor",
+                APP_NAME,
                 summary,
                 body,
             ])
-            .status()
-        {
-            Ok(s) if !s.success() => warn!("notify-send exited {s} for uid {uid}"),
-            Err(e) => warn!("notify-send unavailable: {e}"),
-            _ => {}
+            .uid(uid)
+            .gid(gid)
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn();
+
+        match spawned {
+            Ok(child) => {
+                std::thread::spawn(move || match child.wait_with_output() {
+                    Ok(out) if out.status.success() => {}
+                    Ok(out) => error!(
+                        "notify-send for uid {uid} failed ({}): {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                    Err(e) => error!("notify-send for uid {uid}: {e}"),
+                });
+            }
+            Err(e) => error!("Cannot run notify-send for uid {uid}: {e}"),
+        }
+    }
+
+    if sessions == 0 {
+        debug!("No user sessions to notify: {summary}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fault alerting
+// ---------------------------------------------------------------------------
+
+/// Logs and notifies fault conditions without repeating them every cycle.
+/// See [`Alerts`] for the timing rules.
+pub struct Alerter {
+    alerts: Alerts,
+}
+
+impl Alerter {
+    pub fn new() -> Self {
+        Alerter { alerts: Alerts::new(REMIND_EVERY) }
+    }
+
+    /// Report that the condition `key` is failing this cycle.  It is
+    /// notified at critical urgency after `min_streak` consecutive failures,
+    /// then again every 10 minutes until [`Alerter::clear`] is called.
+    pub fn fault(&mut self, key: &str, summary: &str, detail: &str, min_streak: u32) {
+        match self.alerts.fail(key, Instant::now(), min_streak) {
+            Some(Event::Pending) => warn!("{summary}: {detail}"),
+            Some(Event::Raised) => {
+                error!("{summary}: {detail}");
+                desktop(summary, detail, Urgency::Critical);
+            }
+            Some(Event::Reminder) => {
+                error!("{summary} (ongoing): {detail}");
+                desktop(&format!("{summary} (ongoing)"), detail, Urgency::Critical);
+            }
+            Some(Event::Recovered) | None => debug!("{summary}: {detail}"),
+        }
+    }
+
+    /// Report that the condition `key` is healthy this cycle.  If it had been
+    /// notified as a fault, `summary` and `detail` go out as the recovery notice.
+    pub fn clear(&mut self, key: &str, summary: &str, detail: &str) {
+        if self.alerts.ok(key) == Some(Event::Recovered) {
+            info!("{summary}: {detail}");
+            desktop(summary, detail, Urgency::Normal);
         }
     }
 }
@@ -47,6 +161,10 @@ pub fn desktop(summary: &str, body: &str, urgency: &str) {
 // ---------------------------------------------------------------------------
 // Temperature thresholds
 // ---------------------------------------------------------------------------
+
+/// A warning clears only once the temperature falls below this fraction of
+/// its limit, so a reading hovering at the 90% line does not flap.
+pub const WARNING_CLEAR_FRACTION: f64 = 0.85;
 
 pub enum TempStatus {
     Ok,
@@ -71,21 +189,20 @@ pub fn check(sensor: &'static str, temp: f64, limit: f64) -> TempStatus {
 // Emergency shutdown
 // ---------------------------------------------------------------------------
 
-/// Set a reason string, log it at ERROR, send a critical notification, then
-/// issue an immediate `systemctl poweroff`.  This function does not return
-/// under normal circumstances.
-pub fn emergency_shutdown(reason: &str) {
+/// Log the reason at ERROR, send a critical notification, then issue an
+/// immediate `systemctl poweroff`.  This function does not return.
+pub fn emergency_shutdown(reason: &str) -> ! {
     error!("EMERGENCY SHUTDOWN — {reason}");
-    desktop(
-        "liquidctl-monitor: EMERGENCY SHUTDOWN",
-        reason,
-        "critical",
-    );
-    let _ = std::process::Command::new("systemctl")
-        .args(["poweroff", "--no-wall"])
-        .status();
-    // Give the OS a moment to process the poweroff request; loop as fallback.
-    std::thread::sleep(std::time::Duration::from_secs(5));
-    error!("systemctl poweroff did not terminate the process — killing");
+    desktop("EMERGENCY SHUTDOWN: cooling-control", reason, Urgency::Critical);
+    // Give notify-send a moment to deliver before the session goes away.
+    std::thread::sleep(Duration::from_millis(500));
+    match Command::new("systemctl").args(["poweroff", "--no-wall"]).status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => error!("systemctl poweroff exited {s}"),
+        Err(e) => error!("Cannot run systemctl poweroff: {e}"),
+    }
+    // Give the OS a moment to process the poweroff request.
+    std::thread::sleep(Duration::from_secs(5));
+    error!("systemctl poweroff did not terminate the process — exiting");
     std::process::exit(1);
 }

@@ -17,11 +17,14 @@ StandardError=journal
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
+# read-only rather than true: true hides /run/user, which blocks desktop
+# notifications to the user session bus.
+ProtectHome=read-only
 ReadWritePaths=/etc/cooling-control
 
-# Required capabilities for hardware access
-CapabilityBoundingSet=CAP_SYS_RAWIO
+# CAP_SYS_RAWIO for hardware access; CAP_SETUID/CAP_SETGID so notify-send
+# can run as the logged-in user (their /run/user/<uid> is mode 0700).
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_SETUID CAP_SETGID
 AmbientCapabilities=CAP_SYS_RAWIO
 
 [Install]

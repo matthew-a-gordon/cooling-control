@@ -1,3 +1,4 @@
+use crate::aquacomputer::AqcDevice;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
@@ -8,8 +9,6 @@ use tracing::{debug, warn};
 pub struct SensorPaths {
     /// Directory of the k10temp hwmon entry (AMD CPU die temperatures).
     pub k10temp_dir: Option<PathBuf>,
-    /// Path to the D5 Next coolant temperature input file.
-    pub d5next_coolant: Option<PathBuf>,
     /// Directory of the NIC hwmon entry (PHY + MAC temperatures).
     pub nic_dir: Option<PathBuf>,
 }
@@ -23,13 +22,6 @@ impl SensorPaths {
             warn!("k10temp hwmon not found — CPU temperature monitoring disabled");
         }
 
-        let d5next_coolant = hwmon_dir_by_name("d5next").map(|d| d.join("temp1_input"));
-        if d5next_coolant.is_some() {
-            debug!("d5next hwmon found");
-        } else {
-            warn!("d5next hwmon not found — coolant temperature monitoring disabled");
-        }
-
         let nic_dir = hwmon_dir_with_label_containing(&["PHY", "MAC"]);
         if nic_dir.is_some() {
             debug!("NIC hwmon found: {:?}", nic_dir);
@@ -39,7 +31,6 @@ impl SensorPaths {
 
         SensorPaths {
             k10temp_dir,
-            d5next_coolant,
             nic_dir,
         }
     }
@@ -132,9 +123,14 @@ pub fn read_cpu(paths: &SensorPaths) -> Option<f64> {
 }
 
 /// Read coolant temperature from the D5 Next kernel driver (temp1_input).
-pub fn read_coolant(paths: &SensorPaths) -> Option<f64> {
-    let path = paths.d5next_coolant.as_ref()?;
-    read_millic(path)
+/// Goes through the device handle so it follows the device if its hwmon
+/// directory changes after a USB reset.
+pub fn read_coolant(d5next: &AqcDevice) -> Option<f64> {
+    d5next
+        .read_input("temp1_input")
+        .map(|millic| millic as f64 / 1000.0)
+        .map_err(|e| debug!("coolant: {e}"))
+        .ok()
 }
 
 /// Read NIC PHY + MAC temperatures and return the maximum.

@@ -70,6 +70,11 @@ fn default_value() -> serde_json::Value {
     })
 }
 
+/// The built-in defaults, used when the config file cannot be loaded.
+pub fn defaults() -> Config {
+    serde_json::from_value(default_value()).expect("hardcoded defaults must always deserialise")
+}
+
 /// Load config from `path`, merging missing top-level keys from defaults.
 /// Creates the file with defaults if it doesn't exist.
 pub fn load(path: &str) -> Result<Config> {

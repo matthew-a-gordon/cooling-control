@@ -58,8 +58,8 @@ installs the systemd unit, and creates a default config if one doesn't exist.
         "profile": [30, 5, 40, 10, 50, 25, 60, 65, 70, 100]
     },
     "temperature_limits": {
-        // At 90% of a limit: log WARN + desktop notification (urgency=normal)
-        // At 100% of a limit: ramp all fans/pump to 100%, notify (urgency=critical), then poweroff
+        // At 90% of a limit: log + desktop notification (urgency=critical)
+        // At 100% of a limit: ramp all fans/pump to 100%, notify, then poweroff
         "cpu_max": 95.0,
         "gpu_max": 90.0,
         "coolant_max": 50.0,
@@ -80,6 +80,39 @@ installs the systemd unit, and creates a default config if one doesn't exist.
 
 If a temperature source is unavailable, its channel(s) fall back to 100% duty
 (more cooling, never less).
+
+## Alerts
+
+Every fault is logged to the journal and sent as a desktop notification to
+each logged-in user (via `notify-send`, run as that user):
+
+| Condition | Notified after |
+|---|---|
+| Quadro or D5 Next missing, or a pwm write fails | 2 consecutive cycles |
+| Pump below 500 RPM, or a fan below 100 RPM while set to 20% or more | 3 cycles |
+| A temperature sensor stops reading | 2 cycles |
+| A temperature reaches 90% of its limit | 1 cycle |
+| Invalid config file (running on defaults) | 1 cycle |
+| The daemon panics | immediately |
+
+Faults are critical-urgency notifications.  An ongoing fault is re-sent every
+10 minutes, so one that starts before you log in still reaches you.  When it
+clears, a "recovered" notice follows.  A temperature warning clears once the
+reading drops below 85% of its limit.
+
+The daemon looks up both devices' hwmon directories every cycle, so it keeps
+working after a USB reset moves them to a new `hwmonN`.  When it stops, it
+sets every fan and the pump to 100%.
+
+To check that notifications reach your session:
+
+```bash
+/opt/cooling-control/cooling-control --test-notify
+```
+
+Restarting the service while you are logged in also sends a
+"Cooling control started" notification, which confirms delivery from inside
+the systemd sandbox.
 
 ## Service management
 
