@@ -1,5 +1,6 @@
 use crate::alerts::{Alerts, Event};
 use std::{
+    collections::HashMap,
     os::unix::{fs::MetadataExt, process::CommandExt},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -123,17 +124,33 @@ pub fn desktop(summary: &str, body: &str, urgency: Urgency) {
 /// See [`Alerts`] for the timing rules.
 pub struct Alerter {
     alerts: Alerts,
+    /// Latest (summary, detail) of each failing condition, by key.
+    messages: HashMap<String, (String, String)>,
 }
 
 impl Alerter {
     pub fn new() -> Self {
-        Alerter { alerts: Alerts::new(REMIND_EVERY) }
+        Alerter { alerts: Alerts::new(REMIND_EVERY), messages: HashMap::new() }
+    }
+
+    /// Faults that have been notified and not yet cleared, sorted by key.
+    pub fn active(&self) -> Vec<(&str, &str)> {
+        let mut keys: Vec<&String> =
+            self.messages.keys().filter(|k| self.alerts.is_notified(k)).collect();
+        keys.sort();
+        keys.into_iter()
+            .map(|k| {
+                let (summary, detail) = &self.messages[k];
+                (summary.as_str(), detail.as_str())
+            })
+            .collect()
     }
 
     /// Report that the condition `key` is failing this cycle.  It is
     /// notified at critical urgency after `min_streak` consecutive failures,
     /// then again every 10 minutes until [`Alerter::clear`] is called.
     pub fn fault(&mut self, key: &str, summary: &str, detail: &str, min_streak: u32) {
+        self.messages.insert(key.to_string(), (summary.to_string(), detail.to_string()));
         match self.alerts.fail(key, Instant::now(), min_streak) {
             Some(Event::Pending) => warn!("{summary}: {detail}"),
             Some(Event::Raised) => {
@@ -151,6 +168,7 @@ impl Alerter {
     /// Report that the condition `key` is healthy this cycle.  If it had been
     /// notified as a fault, `summary` and `detail` go out as the recovery notice.
     pub fn clear(&mut self, key: &str, summary: &str, detail: &str) {
+        self.messages.remove(key);
         if self.alerts.ok(key) == Some(Event::Recovered) {
             info!("{summary}: {detail}");
             desktop(summary, detail, Urgency::Normal);

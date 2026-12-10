@@ -114,6 +114,32 @@ Restarting the service while you are logged in also sends a
 "Cooling control started" notification, which confirms delivery from inside
 the systemd sandbox.
 
+## Desktop widget
+
+Each cycle the daemon writes a JSON snapshot of temperatures, pump and fan
+speeds, and active faults to `/run/cooling-control/status.json`.  Desktop
+widgets read only that file, so supporting another desktop means writing
+another reader.  The format and a Waybar example are in
+[docs/status-file.md](docs/status-file.md).
+
+### GNOME Shell
+
+`frontends/gnome-shell/` contains a top bar indicator that shows CPU, GPU and
+coolant temperatures and pump RPM.  It turns red with a warning icon on any
+fault, or when the daemon is stopped or stale.  Its menu lists every sensor,
+pump and fan speed, and the active faults.
+
+```bash
+# As your normal user, not root
+./frontends/gnome-shell/install.sh
+```
+
+Log out and back in to load it (GNOME on Wayland only picks up new or changed
+extensions at login).  To change what the top bar shows, edit `PANEL_ITEMS` in
+`status.js` and reinstall.
+
+Run the formatting tests with `gjs -m frontends/gnome-shell/test/status.test.js`.
+
 ## Service management
 
 ```bash

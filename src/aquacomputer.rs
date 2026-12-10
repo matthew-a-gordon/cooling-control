@@ -11,6 +11,10 @@ use tracing::debug;
 
 pub struct Channel {
     pub name: &'static str,
+    /// Display name for status readers, or `None` if nothing is plugged into
+    /// this header.  Unlabelled channels run at the fallback duty and are not
+    /// speed-checked or reported.
+    pub label: Option<&'static str>,
     /// hwmon pwm attribute that sets this channel's duty.
     pub pwm: &'static str,
     /// hwmon attribute that reports this channel's speed in RPM.
@@ -32,8 +36,13 @@ pub struct DeviceDescriptor {
     pub channels: &'static [Channel],
 }
 
-const fn fan(name: &'static str, pwm: &'static str, rpm_input: &'static str) -> Channel {
-    Channel { name, pwm, rpm_input, min_rpm: 100, check_from_duty: 20 }
+const fn fan(
+    name: &'static str,
+    label: Option<&'static str>,
+    pwm: &'static str,
+    rpm_input: &'static str,
+) -> Channel {
+    Channel { name, label, pwm, rpm_input, min_rpm: 100, check_from_duty: 20 }
 }
 
 pub static QUADRO: DeviceDescriptor = DeviceDescriptor {
@@ -41,10 +50,10 @@ pub static QUADRO: DeviceDescriptor = DeviceDescriptor {
     hwmon_name: "quadro",
     impact: "radiator and motherboard fan speeds are not being controlled",
     channels: &[
-        fan("fan1", "pwm1", "fan1_input"),
-        fan("fan2", "pwm2", "fan2_input"),
-        fan("fan3", "pwm3", "fan3_input"),
-        fan("fan4", "pwm4", "fan4_input"),
+        fan("fan1", Some("Radiator fan 1"), "pwm1", "fan1_input"),
+        fan("fan2", Some("Radiator fan 2"), "pwm2", "fan2_input"),
+        fan("fan3", Some("Motherboard fan"), "pwm3", "fan3_input"),
+        fan("fan4", None, "pwm4", "fan4_input"),
     ],
 };
 
@@ -55,12 +64,13 @@ pub static D5NEXT: DeviceDescriptor = DeviceDescriptor {
     channels: &[
         Channel {
             name: "pump",
+            label: Some("Pump"),
             pwm: "pwm1",
             rpm_input: "fan1_input",
             min_rpm: 500,
             check_from_duty: 0,
         },
-        fan("fan", "pwm2", "fan2_input"),
+        fan("fan", None, "pwm2", "fan2_input"),
     ],
 };
 
@@ -162,28 +172,45 @@ impl AqcDevice {
         }
     }
 
-    /// Check the measured speed of each channel in `speeds` (the channels we
-    /// actively command; unused headers read 0 RPM).  Returns one message
-    /// per channel that is stalled or whose speed cannot be read.
-    pub fn speed_faults(&self, speeds: &[(&str, u8)]) -> Vec<String> {
-        let mut faults = Vec::new();
-        for &(name, duty) in speeds {
-            let Some(ch) = self.desc.channels.iter().find(|c| c.name == name) else {
-                continue;
-            };
-            match self.read_input(ch.rpm_input) {
-                Ok(rpm) => {
-                    if is_stalled(ch, duty, rpm) {
-                        faults.push(format!(
-                            "{name} at {rpm} RPM while set to {duty}% (expected at least {} RPM)",
-                            ch.min_rpm
-                        ));
-                    }
-                }
-                Err(e) => faults.push(format!("{name} speed unreadable: {e}")),
-            }
+    /// Read the measured speed of every labelled channel.  `speeds` holds
+    /// the duties commanded this cycle; pass an empty slice when the device
+    /// could not be driven.  Speeds are read either way, but only driven
+    /// channels are checked for stalls.
+    pub fn read_channels(&self, speeds: &[(&str, u8)]) -> Vec<ChannelReading> {
+        self.desc
+            .channels
+            .iter()
+            .filter(|ch| ch.label.is_some())
+            .map(|ch| {
+                let duty = speeds.iter().find(|(n, _)| *n == ch.name).map(|(_, d)| *d);
+                let rpm = self.read_input(ch.rpm_input).map_err(|e| e.to_string());
+                ChannelReading { channel: ch, device: self.desc.label, duty, rpm }
+            })
+            .collect()
+    }
+}
+
+pub struct ChannelReading {
+    pub channel: &'static Channel,
+    pub device: &'static str,
+    /// Duty commanded this cycle, `None` if the channel was not driven.
+    pub duty: Option<u8>,
+    pub rpm: std::result::Result<i64, String>,
+}
+
+impl ChannelReading {
+    /// A message if this driven channel is stalled or its speed is unreadable.
+    pub fn fault(&self) -> Option<String> {
+        let duty = self.duty?;
+        let name = self.channel.name;
+        match &self.rpm {
+            Ok(rpm) if is_stalled(self.channel, duty, *rpm) => Some(format!(
+                "{name} at {rpm} RPM while set to {duty}% (expected at least {} RPM)",
+                self.channel.min_rpm
+            )),
+            Ok(_) => None,
+            Err(e) => Some(format!("{name} speed unreadable: {e}")),
         }
-        faults
     }
 }
 

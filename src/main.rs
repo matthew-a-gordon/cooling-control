@@ -6,11 +6,12 @@ mod logging;
 mod notify;
 mod sensors;
 mod signal;
+mod status;
 
 use aquacomputer::{AqcDevice, D5NEXT, QUADRO};
 use notify::{Alerter, TempStatus, Urgency};
 use std::{sync::atomic::Ordering, thread, time::Duration};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// Consecutive failing cycles before each kind of fault is notified.  One
 /// cycle is `monitoring.interval` seconds plus device write time.
@@ -46,6 +47,7 @@ fn main() {
     let mut alerter = Alerter::new();
     let mut quadro = AqcDevice::new(&QUADRO);
     let mut d5next = AqcDevice::new(&D5NEXT);
+    let mut status_write_failing = false;
 
     let mut smoothing = control::SmoothingState::new();
     let alpha  = config.monitoring.smoothing_factor;
@@ -176,7 +178,7 @@ fn main() {
         }
 
         // ── Quadro: radiator fans (1+2), motherboard fan (3), fan4 default ───
-        let mut quadro_speed_faults = Vec::new();
+        let mut quadro_channels = Vec::new();
         if quadro_fault.is_none() {
             let fan1_2 = coolant
                 .map(|c| control::interpolate(&config.fan_curve.radiator_profile, c))
@@ -194,17 +196,20 @@ fn main() {
                     if nic.is_some() {
                         info!("Set motherboard fan (3) to {}% for {}", fan3, fmt_temp(nic));
                     }
-                    quadro_speed_faults = quadro.speed_faults(&speeds);
+                    quadro_channels = quadro.read_channels(&speeds);
                 }
                 Err(e) => quadro_fault = Some(e.to_string()),
             }
 
             thread::sleep(Duration::from_millis(200));
         }
-        report_device(&mut alerter, &quadro, quadro_fault, quadro_speed_faults);
+        if quadro_channels.is_empty() {
+            quadro_channels = quadro.read_channels(&[]);
+        }
+        report_device(&mut alerter, &quadro, quadro_fault, &quadro_channels);
 
         // ── D5 Next: pump (max CPU/GPU temp), D5 fan default ─────────────────
-        let mut d5_speed_faults = Vec::new();
+        let mut d5_channels = Vec::new();
         if d5_fault.is_none() {
             let pump = match (cpu, gpu) {
                 (Some(c), Some(g)) => {
@@ -221,11 +226,34 @@ fn main() {
             let speeds = [("pump", pump)];
 
             match d5next.set_speeds(&speeds, 100) {
-                Ok(()) => d5_speed_faults = d5next.speed_faults(&speeds),
+                Ok(()) => d5_channels = d5next.read_channels(&speeds),
                 Err(e) => d5_fault = Some(e.to_string()),
             }
         }
-        report_device(&mut alerter, &d5next, d5_fault, d5_speed_faults);
+        if d5_channels.is_empty() {
+            d5_channels = d5next.read_channels(&[]);
+        }
+        report_device(&mut alerter, &d5next, d5_fault, &d5_channels);
+
+        // ── Status file for desktop widgets ──────────────────────────────────
+        let mut snapshot = status::Status::new();
+        snapshot.temperature("cpu",         "CPU",         cpu,     limits.cpu_max);
+        snapshot.temperature("gpu",         "GPU",         gpu,     limits.gpu_max);
+        snapshot.temperature("coolant",     "Coolant",     coolant, limits.coolant_max);
+        snapshot.temperature("motherboard", "Motherboard", nic,     limits.motherboard_max);
+        snapshot.channels(&d5_channels);
+        snapshot.channels(&quadro_channels);
+        for (summary, detail) in alerter.active() {
+            snapshot.fault(summary, detail);
+        }
+        match snapshot.write() {
+            Ok(()) => status_write_failing = false,
+            Err(e) if !status_write_failing => {
+                warn!("Status file not updated, desktop widgets will show stale data: {e:#}");
+                status_write_failing = true;
+            }
+            Err(_) => {}
+        }
 
         thread::sleep(Duration::from_secs_f64(config.monitoring.interval));
     }
@@ -258,7 +286,7 @@ fn report_device(
     alerter: &mut Alerter,
     dev: &AqcDevice,
     link_fault: Option<String>,
-    speed_faults: Vec<String>,
+    channels: &[aquacomputer::ChannelReading],
 ) {
     let label = dev.desc.label;
     let link_key = format!("{}:link", dev.desc.hwmon_name);
@@ -283,6 +311,7 @@ fn report_device(
         ),
     }
 
+    let speed_faults: Vec<String> = channels.iter().filter_map(|c| c.fault()).collect();
     if speed_faults.is_empty() {
         alerter.clear(
             &speed_key,

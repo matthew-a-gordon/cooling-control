@@ -21,6 +21,11 @@ ProtectSystem=strict
 # notifications to the user session bus.
 ProtectHome=read-only
 ReadWritePaths=/etc/cooling-control
+# /run/cooling-control/status.json is read by desktop widgets.  systemd
+# creates the directory on start and removes it on stop, so a missing file
+# means the daemon is not running.
+RuntimeDirectory=cooling-control
+RuntimeDirectoryMode=0755
 
 # CAP_SYS_RAWIO for hardware access; CAP_SETUID/CAP_SETGID so notify-send
 # can run as the logged-in user (their /run/user/<uid> is mode 0700).

@@ -1,0 +1,7 @@
+{
+  "uuid": "cooling-control@local",
+  "name": "Cooling Control",
+  "description": "Shows temperatures, pump and fan speeds, and faults reported by the cooling-control daemon.",
+  "shell-version": ["51"],
+  "version-name": "1"
+}

@@ -60,6 +60,11 @@ impl Alerts {
         }
     }
 
+    /// Whether `key` is failing and has been notified.
+    pub fn is_notified(&self, key: &str) -> bool {
+        self.active.get(key).is_some_and(|st| st.notified_at.is_some())
+    }
+
     /// Report that `key` is healthy this cycle.
     pub fn ok(&mut self, key: &str) -> Option<Event> {
         match self.active.remove(key) {
@@ -89,7 +94,9 @@ mod tests {
         let t = Instant::now();
         assert_eq!(a.fail("k", t, 3), Some(Event::Pending));
         assert_eq!(a.fail("k", t, 3), None);
+        assert!(!a.is_notified("k"));
         assert_eq!(a.fail("k", t, 3), Some(Event::Raised));
+        assert!(a.is_notified("k"));
     }
 
     #[test]

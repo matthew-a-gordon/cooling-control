@@ -1,0 +1,29 @@
+/* Fixed-width digits so the panel label does not jitter as values change. */
+.cooling-control-panel-label,
+.cooling-control-value {
+  font-feature-settings: "tnum";
+}
+
+/* Fault, stale or offline state. */
+.cooling-control-alert {
+  color: #ff7b63;
+}
+
+.cooling-control-warning {
+  color: #f8e45c;
+  font-weight: bold;
+}
+
+.cooling-control-missing {
+  color: #9a9996;
+}
+
+.cooling-control-fault-summary {
+  font-weight: bold;
+  color: #ff7b63;
+}
+
+.cooling-control-fault-detail {
+  width: 26em;
+  font-size: 0.9em;
+}
