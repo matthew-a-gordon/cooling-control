@@ -33,3 +33,11 @@ if uuid not in current:
 PY
     echo "Enabled for next login. Log out and back in to load it."
 fi
+
+# The Extensions app's main switch overrides every per-extension setting.
+if [ "$(gsettings get org.gnome.shell disable-user-extensions)" = "true" ]; then
+    echo
+    echo "WARNING: user extensions are switched off globally, so this one will not load."
+    echo "Turn them on in the Extensions app, or run:"
+    echo "  gsettings set org.gnome.shell disable-user-extensions false"
+fi
